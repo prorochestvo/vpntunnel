@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"sync"
 	"time"
 
@@ -23,22 +24,25 @@ import (
 // the tunnel dialer and resolver passed to each Forward call. The maxBody
 // parameter caps response body reads via the request's http.MaxBytesReader; it
 // must match the proxy handler's configured value. log must not be nil. Safe
-// for concurrent use; the transport cache uses sync.Map.
+// for concurrent use; the transport cache is guarded by a mutex.
 func NewTunnelForwarder(maxBody int64, log *slog.Logger) *tunnelForwarder {
 	return &tunnelForwarder{
-		maxBody: maxBody,
-		log:     log,
+		maxBody:    maxBody,
+		log:        log,
+		transports: make(map[string]cachedTransport),
 	}
 }
 
 // tunnelForwarder dispatches the validated outbound *http.Request through the
 // selected tunnel's dialer, enforcing the IP deny-list and mapping upstream
 // failures to the envelope error codes. Safe for concurrent use; the transport
-// cache uses sync.Map.
+// cache is guarded by mu.
 type tunnelForwarder struct {
-	maxBody    int64
-	log        *slog.Logger
-	transports sync.Map // map[string]*http.Transport, keyed by tunnel ID
+	maxBody int64
+	log     *slog.Logger
+
+	mu         sync.Mutex
+	transports map[string]cachedTransport // keyed by tunnel ID; guarded by mu
 }
 
 // Forward dispatches r through the tunnel identified by tunnelID. dialer and
@@ -155,9 +159,25 @@ func (f *tunnelForwarder) classifyRawError(err error) error {
 // transportFor returns the cached *http.Transport for tunnelID, building and
 // storing one on first access. The transport's DialContext enforces the IP
 // deny-list before dialing through the tunnel.
+//
+// The cache entry is bound to the dialer it was built with. The on-demand
+// scheduler closes a tunnel's device when it switches to another tunnel or
+// when the idle TTL elapses, and builds a new device when the tunnel is
+// requested again. When the router hands over a different dialer for the same
+// tunnelID, the stale transport is replaced and its idle connections are
+// closed; otherwise every later request would dial through the closed device.
+// The resolver is not compared: the router takes it from the same device as
+// the dialer. A dialer of a non-comparable dynamic type never matches, so it
+// gets a new transport on each call.
 func (f *tunnelForwarder) transportFor(id string, dialer dialer, resolver resolver) *http.Transport {
-	if existing, ok := f.transports.Load(id); ok {
-		return existing.(*http.Transport)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if existing, ok := f.transports[id]; ok {
+		if sameDialer(existing.dialer, dialer) {
+			return existing.transport
+		}
+		existing.transport.CloseIdleConnections()
 	}
 	t := &http.Transport{
 		DialContext:           f.denyAwareDial(dialer, resolver),
@@ -168,8 +188,28 @@ func (f *tunnelForwarder) transportFor(id string, dialer dialer, resolver resolv
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableCompression:    false,
 	}
-	actual, _ := f.transports.LoadOrStore(id, t)
-	return actual.(*http.Transport)
+	f.transports[id] = cachedTransport{dialer: dialer, transport: t}
+	return t
+}
+
+// cachedTransport is one transport cache entry: the transport and the dialer
+// its DialContext captured.
+type cachedTransport struct {
+	dialer    dialer
+	transport *http.Transport
+}
+
+// sameDialer reports whether a and b hold the same comparable dialer value. It
+// returns false when either dynamic type is not comparable, because == on such
+// interface values panics at run time.
+func sameDialer(a, b dialer) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if !reflect.TypeOf(a).Comparable() || !reflect.TypeOf(b).Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // dialer is the minimal outbound-connection contract the transport builder
