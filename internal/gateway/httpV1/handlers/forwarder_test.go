@@ -450,6 +450,99 @@ func TestTunnelForwarder_Forward(t *testing.T) {
 			t.Fatal("Forward did not return within 3s after client disconnect")
 		}
 	})
+
+	t.Run("rebuilt_device_for_same_tunnel_id_is_used_instead_of_closed_one", func(t *testing.T) {
+		t.Parallel()
+
+		// keep-alives off: every request must dial, so a stale cached transport
+		// would dial through the closed first device.
+		upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		upstream.Config.SetKeepAlivesEnabled(false)
+		upstream.Start()
+		t.Cleanup(upstream.Close)
+
+		inner, res := forwardToServer(t, upstream)
+		first := &closableDialer{inner: inner}
+		second := &closableDialer{inner: inner}
+		fwdr := handlers.NewTunnelForwarder(1<<20, slog.New(slog.DiscardHandler))
+
+		w1 := httptest.NewRecorder()
+		require.NoError(t, fwdr.Forward(w1, buildOutboundRequest(t, http.MethodGet, "http://example.com/a"), "se-sto-wg-001", first, res))
+		require.Equal(t, http.StatusOK, w1.Code)
+
+		// the scheduler tears the first device down and builds a new one for the same id.
+		first.closed.Store(true)
+
+		w2 := httptest.NewRecorder()
+		require.NoError(t, fwdr.Forward(w2, buildOutboundRequest(t, http.MethodGet, "http://example.com/b"), "se-sto-wg-001", second, res))
+		assert.Equal(t, http.StatusOK, w2.Code)
+		assert.Equal(t, "ok", w2.Body.String())
+		assert.Equal(t, int64(1), first.count.Load(), "closed device must not be dialled again")
+		assert.Equal(t, int64(1), second.count.Load(), "new device must carry the second request")
+	})
+
+	t.Run("replaced_transport_closes_its_idle_connections", func(t *testing.T) {
+		t.Parallel()
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}))
+		t.Cleanup(upstream.Close)
+
+		inner, res := forwardToServer(t, upstream)
+		var firstConnClosed atomic.Bool
+		first := &closableDialer{inner: dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+			c, err := inner.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return &closeFlagConn{Conn: c, closed: &firstConnClosed}, nil
+		})}
+		second := &closableDialer{inner: inner}
+		fwdr := handlers.NewTunnelForwarder(1<<20, slog.New(slog.DiscardHandler))
+
+		w1 := httptest.NewRecorder()
+		require.NoError(t, fwdr.Forward(w1, buildOutboundRequest(t, http.MethodGet, "http://example.com/a"), "se-sto-wg-001", first, res))
+		require.Equal(t, http.StatusOK, w1.Code)
+		first.closed.Store(true)
+
+		w2 := httptest.NewRecorder()
+		require.NoError(t, fwdr.Forward(w2, buildOutboundRequest(t, http.MethodGet, "http://example.com/b"), "se-sto-wg-001", second, res))
+		require.Equal(t, http.StatusOK, w2.Code)
+		assert.Eventually(t, firstConnClosed.Load, time.Second, 10*time.Millisecond,
+			"idle connection of the replaced transport must be closed")
+	})
+}
+
+// closeFlagConn records that Close was called on the wrapped connection.
+type closeFlagConn struct {
+	net.Conn
+	closed *atomic.Bool
+}
+
+func (c *closeFlagConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// closableDialer simulates an on-demand WireGuard device: it counts dials and
+// fails every dial after closed is set, as a torn-down netstack does.
+type closableDialer struct {
+	inner  dialer
+	count  atomic.Int64
+	closed atomic.Bool
+}
+
+var _ dialer = (*closableDialer)(nil)
+
+func (c *closableDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	c.count.Add(1)
+	if c.closed.Load() {
+		return nil, connRefusedErr()
+	}
+	return c.inner.DialContext(ctx, network, address)
 }
 
 // assertNoHostPort checks that no captured log record contains a host:port
