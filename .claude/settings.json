@@ -8,10 +8,7 @@
       }
     }
   },
-  "enabledPlugins": {
-    "stack-go@starterkit": true,
-    "knowledge@starterkit": true
-  },
+  "enabledPlugins": {},
   "permissions": {
     "allow": [
       "Bash(grep:*)",
