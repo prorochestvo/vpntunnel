@@ -2,7 +2,7 @@
 
 Lightweight forward HTTP proxy that routes every byte of egress through a
 **userspace WireGuard tunnel** — no root, no `setcap`, no host-level VPN.
-One static binary, systemd service.
+One static binary, shipped as a container image.
 
 ```
    ┌────────┐  HTTP / CONNECT       ┌─────────────┐   WireGuard    ┌──────────┐
@@ -44,8 +44,9 @@ is opaque.
   `GET /v1/admin/health`: `ok` / `degraded` / `down` with per-tunnel handshake age.
 - **Optional Telegram notifications** on tunnel changes (startup, reconnect,
   on-demand zone switches).
-- **Single static binary** (`CGO_ENABLED=0`) deployed as a systemd service on an
-  immutable, self-healing release layout — see [DEPLOY.md](./DEPLOY.md).
+- **Single static binary** (`CGO_ENABLED=0`) in a distroless non-root image
+  (`ghcr.io/prorochestvo/vpntunnel`), run as a container on vault — see
+  [DEPLOY.md](./DEPLOY.md).
 
 ## Quick start
 
@@ -98,14 +99,14 @@ chmod 0600 ./configs/auth/token ./configs/auth/proxy_token ./configs/auth/admin_
 
 ```bash
 # 4. Build and run. Locally the API serves plain HTTP (no TLS flags needed);
-#    production adds -tls-cert-dir to serve HTTPS — see DEPLOY.md.
+#    production is plain HTTP too, behind cloudflared — see DEPLOY.md.
 make build && ./build/vpntunnel -config ./configs/proxy.json
 ```
 
 On first run the daemon generates `./configs/auth/tunnel-id.key` (64 random
 bytes, mode 0600) if it is absent. Treat it like a private key — see
-[Security](#security). For a remote-server deployment via systemd + GitHub
-Actions, see [DEPLOY.md](./DEPLOY.md).
+[Security](#security). For the container deploy on vault, see
+[DEPLOY.md](./DEPLOY.md).
 
 ## Using the proxy (as a client)
 
@@ -137,19 +138,18 @@ header-injecting extension (e.g. FoxyProxy "Custom Header").
 | Symptom | Probable cause | Fix |
 |---|---|---|
 | `407 Proxy Authentication Required` | wrong/missing token, or sent as `Authorization` instead of `Proxy-Authorization` | check the token; use `--proxy-header` / `ProxyConnectHeader` |
-| `Connection refused` on the proxy port | daemon down, or listening on loopback while you connect remotely | `journalctl -u vpntunnel -n 200 --no-pager`; check `listen` |
+| `Connection refused` on the proxy port | daemon down, or listening on loopback while you connect remotely | `journalctl CONTAINER_NAME=vpntunnel -n 200 --no-pager`; check `listen` |
 | Exit IP is your real IP | proxy URL points at the wrong host, or upstream isn't routing | confirm via `curl --proxy http://<host>:7788 --proxy-header "Proxy-Authorization: Bearer <token>" https://api.ipify.org` |
 | HTTPS hangs ~30s then times out | WireGuard handshake stale or peer unreachable | query the health endpoint (below); a `down` status means the tunnel is dead |
 
-For tunnel-level state, query the health endpoint with the admin token. On the
-production host the API serves HTTPS with a self-signed cert, so pass `-k`; a
-local dev daemon without `-tls-cert-dir` serves plain HTTP (drop the `-k`, use
-`http://`):
+For tunnel-level state, query the health endpoint with the admin token. The API
+serves plain HTTP (the container does not pass `-tls-cert-dir`; production sits
+behind cloudflared):
 
 ```bash
-curl -k -sS \
-  -H "X-Vpntunnel-Token: $(cat /opt/vpntunnel/configs/auth/admin_token)" \
-  https://<host>:8888/v1/admin/health | jq .
+curl -sS \
+  -H "X-Vpntunnel-Token: $(cat ./configs/auth/admin_token)" \
+  http://<host>:8888/v1/admin/health | jq .
 # 200 {"status":"ok",      "tunnels":[{"id":"se-sto","healthy":true, "handshake_age_seconds":42}]}
 # 200 {"status":"degraded","tunnels":[{...healthy:true...},{...healthy:false...}]}
 # 503 {"status":"down",    "tunnels":[{"id":"se-sto","healthy":false,"handshake_age_seconds":312}]}
@@ -190,9 +190,10 @@ A few things that are **not** in `proxy.json`, or that bite if missed:
   `.conf` files are warn-skipped, not fatal. Any wg-quick `.conf` works — any
   WireGuard provider or your own peer.
 - **TLS is set by CLI flags, not `proxy.json`.** `-tls-cert-dir` (empty → plain
-  HTTP, loopback/dev only; a path → HTTPS 1.3 with a self-signed cert the daemon
-  manages), `-tls-hostname` (default `localhost`), `-tls-ip-sans`
-  (comma-separated). Production passes `-tls-cert-dir`; locally the API is HTTP.
+  HTTP; a path → HTTPS 1.3 with a self-signed cert the daemon manages),
+  `-tls-hostname` (default `localhost`), `-tls-ip-sans` (comma-separated).
+  Neither production nor local dev passes `-tls-cert-dir`: production is plain
+  HTTP behind cloudflared.
 - **Optional Telegram notifications** via the `VPNTUNNEL_TELEGRAMBOT_DSN` env
   var (`tbot://<adminChatID>:@<botToken>/`). Unset disables them; a malformed
   DSN only warns and disables — it never blocks startup. See
@@ -200,17 +201,16 @@ A few things that are **not** in `proxy.json`, or that bite if missed:
 
 ## Deploying
 
-One static binary, deployed to a single host as a systemd unit. Every `v*` tag
-uploads a fresh binary into an immutable per-version artifact store, atomically
-flips the `release` channel symlink, restarts the unit, and self-heals back to
-the previous version if the restart or `/v1/admin/health` check fails. Pushes to
-`main` and PRs run lint + tests only. Full operator guide — host bootstrap,
-GitHub Environment secrets, exit rotation, rollback, and the log streams — is in
-**[DEPLOY.md](./DEPLOY.md)**.
+One static binary in a container image. Every `v*` tag builds the image and
+pushes it to `ghcr.io/prorochestvo/vpntunnel`; the vault repository pins the
+digest and deploys it (read-only rootfs, non-root, all capabilities dropped,
+plain HTTP behind cloudflared). Pushes to `main` and `dev` run lint + tests only.
+The full operator guide — pipeline, host layout, rotation, rollback and the log
+streams — is in **[DEPLOY.md](./DEPLOY.md)**.
 
 ## Observability
 
-The daemon emits an operational log (stdout → journald) and a rotating JSONL
+The daemon emits an operational log (stdout → the Docker log driver) and a rotating JSONL
 access log (via lumberjack). Neither ever contains a Bearer token,
 `Authorization`, or `Proxy-Authorization` field. Health is exposed at
 `GET /v1/admin/health`. Log shapes and the full health-body contract are in
