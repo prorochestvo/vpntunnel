@@ -1,0 +1,13 @@
+.git
+.github
+.agents
+.claude
+.idea
+.env
+build
+logs
+tmp
+configs/auth
+configs/tls
+configs/tunnels
+*.paw
