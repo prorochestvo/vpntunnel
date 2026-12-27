@@ -1,10 +1,6 @@
-# Production pipeline — runs on every v* tag push. Lints + tests the tagged
-# commit, builds the binary, and deploys to the production host behind the PRIME
-# environment's required-reviewer gate.
-#
-# Concurrency group `deploy-production` is constant per env, not per tag —
-# two simultaneous tag pushes would otherwise race the same server. Tag pushes
-# are deliberate and rare, so queuing them costs nothing.
+# Release pipeline — runs on every v* tag push. Lints + tests the tagged commit,
+# then builds the container image and pushes it to GHCR. It does not deploy:
+# vault pins the image digest in its own repository and deploys from there.
 name: release
 on:
   push:
@@ -32,21 +28,12 @@ jobs:
       - run: make lint-new
       - run: make test
 
-  deploy:
+  image:
     needs: lint-and-test
     runs-on: ubuntu-latest
-    # `PRIME` GH Environment gates this job on the required-reviewer rule.
-    # Configure the rule in repo → Settings → Environments → PRIME before
-    # the first v* tag push.
-    environment: PRIME
     permissions:
       contents: read
-    # Constant group key serializes deploys across different tag refs hitting
-    # the same server. Per-ref groups do NOT serialize across tags — two
-    # concurrent tag pushes could SSH the server simultaneously.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+      packages: write
     steps:
       - name: Validate tag is semver
         run: |
@@ -59,382 +46,31 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
         with:
-          go-version-file: go.mod
-          cache: true
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build binary
-        run: CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ./build/vpntunnel ./cmd/vpntunnel/
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
 
-      - name: Compute binary SHA256
-        run: |
-          set -euo pipefail
-          BINARY_SHA256=$(sha256sum ./build/vpntunnel | awk '{print $1}')
-          echo "BINARY_SHA256=$BINARY_SHA256" >> "$GITHUB_ENV"
-
-      - name: Compute VERSION_ID
-        # VERSION_ID = <UTC timestamp>-r_<version>. The UTC timestamp keeps the
-        # artifact store chronologically sortable across machines; the leading
-        # channel letter (r = release) reads at a glance. <version> is the git
-        # tag with its leading 'v' stripped. date -u runs on the GH runner, so
-        # the stamp is unambiguous regardless of host timezone.
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          VERSION_ID="$(date -u +%Y%m%d%H%M%S)-r_${version}"
-          echo "VERSION_ID=$VERSION_ID" >> "$GITHUB_ENV"
-
-      - name: Assert required env-scoped variables are set
-        # SSH_PRIVATEKEY (secret) is intentionally NOT checked here: GHA masks
-        # secrets to "***" when injected via env, so an empty secret is
-        # indistinguishable from a set one in this assertion. The SSH step
-        # itself fails fast if the secret is missing.
-        run: |
-          missing=0
-          for v in SSH_HOSTNAME SSH_HOSTPORT SSH_USERNAME REMOTE_DIR; do
-            val_var="vars_${v}"
-            if [ -z "${!val_var:-}" ]; then
-              echo "Required variable '$v' is not set in the PRIME environment (or at repository level)"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ] || exit 1
+      - name: Print image digest
         env:
-          vars_SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          vars_SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          vars_SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-          vars_REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-
-      - name: Set up SSH client
-        # Write the deploy key + known_hosts onto the runner. ssh-keyscan is
-        # trust-on-first-use — matches the prior appleboy/ssh-action default.
-        env:
-          SSH_PRIVATEKEY: ${{ secrets.SSH_PRIVATEKEY }}
-          SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          # install -m 600 creates the file with the right perms BEFORE any content
-          # lands in it, so the secret never sits at default umask during the write.
-          install -m 600 /dev/null /tmp/deploy_key
-          # printf adds exactly one trailing newline; ssh requires the key to end
-          # with one. If the secret already has trailing whitespace, ssh tolerates it.
-          printf '%s\n' "$SSH_PRIVATEKEY" > /tmp/deploy_key
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          ssh-keyscan -p "$SSH_HOSTPORT" -H "$SSH_HOSTNAME" > ~/.ssh/known_hosts 2>/dev/null
-          chmod 600 ~/.ssh/known_hosts
-
-      - name: Copy binary to host
-        # Upload straight into artifacts/$VERSION_ID/. The VERSION_ID carries a
-        # UTC timestamp, so the directory is unique to this deploy: it is never a
-        # live symlink target and never a running inode, so there is no ETXTBSY
-        # risk and no need for a .upload temp + rename dance. SHA256 is verified
-        # in "Deploy on host" before the channel is flipped; a mismatch removes
-        # only the fresh artifact dir and never touches the live channel.
-        env:
-          REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-          SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-        run: |
-          set -euo pipefail
-          exec > >(tee -a "$RUNNER_TEMP/deploy_trace.log") 2>&1
-          ssh -i /tmp/deploy_key -p "$SSH_HOSTPORT" \
-            -o BatchMode=yes -o ConnectTimeout=30 \
-            "$SSH_USERNAME@$SSH_HOSTNAME" "mkdir -p '$REMOTE_DIR/artifacts/$VERSION_ID'"
-          scp -i /tmp/deploy_key \
-            -o ConnectTimeout=30 \
-            -P "$SSH_HOSTPORT" \
-            ./build/vpntunnel \
-            "$SSH_USERNAME@$SSH_HOSTNAME:$REMOTE_DIR/artifacts/$VERSION_ID/vpntunnel"
-
-      - name: Capture current channel target
-        # Read bin/release's target BEFORE the flip so both the deploy step (on a
-        # failed restart) and the health-check step (on a failed probe) can roll
-        # the channel back to the last-good VERSION_ID. Single source of truth for
-        # PREV; "none" on the very first deploy guards against ln -sfn none.
-        env:
-          REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-          SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-        run: |
-          set -euo pipefail
-          exec > >(tee -a "$RUNNER_TEMP/deploy_trace.log") 2>&1
-          PREV_TARGET=$(ssh -i /tmp/deploy_key -p "$SSH_HOSTPORT" \
-            -o BatchMode=yes -o ConnectTimeout=30 \
-            "$SSH_USERNAME@$SSH_HOSTNAME" \
-            "readlink '$REMOTE_DIR/bin/release' 2>/dev/null || echo none")
-          echo "PREV_TARGET=$PREV_TARGET" >> "$GITHUB_ENV"
-
-      - name: Deploy on host
-        env:
-          REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-          SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-        run: |
-          set -euo pipefail
-          exec > >(tee -a "$RUNNER_TEMP/deploy_trace.log") 2>&1
-          # The heredoc is UNQUOTED — runner-side vars ($REMOTE_DIR, $BINARY_SHA256,
-          # $VERSION_ID, $SSH_USERNAME, $SSH_HOSTNAME) expand before SSH.
-          # Remote-side vars (\$PREV, \$actual, \$new, etc.) are backslash-escaped
-          # so they evaluate inside the remote shell.
-          timeout 3m ssh -i /tmp/deploy_key \
-            -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            -p "$SSH_HOSTPORT" "$SSH_USERNAME@$SSH_HOSTNAME" bash -s <<EOF
-          set -euo pipefail
-          new="$REMOTE_DIR/artifacts/$VERSION_ID/vpntunnel"
-          dump_diagnostics() {
-            echo "==== journalctl (last 200 lines) ===="
-            sudo /bin/journalctl -u vpntunnel -n 200 --no-pager || true
-            echo "INFO: previous channel target was \$PREV"
-            if [ "\$PREV" != "none" ]; then
-              echo "  rollback: ssh $SSH_USERNAME@$SSH_HOSTNAME 'ln -sfn \$PREV $REMOTE_DIR/bin/release.tmp && mv -Tf $REMOTE_DIR/bin/release.tmp $REMOTE_DIR/bin/release && sudo /bin/systemctl restart vpntunnel'"
-            else
-              echo "  (no previous channel target to roll back to — this was the first deploy)"
-            fi
-          }
-          # verify the scp transfer was not truncated/corrupted before flipping the
-          # channel. this is integrity protection, NOT authenticity — both the binary
-          # and the expected hash travel over the same SSH channel. The hash is checked
-          # on the fresh artifact dir, so a mismatch removes only that dir and never
-          # touches the live channel or a running binary.
-          expected="$BINARY_SHA256"
-          actual=\$(sha256sum "\$new" | awk '{print \$1}')
-          if [ "\$actual" != "\$expected" ]; then
-            echo "ERROR: SHA256 mismatch — uploaded binary is corrupted or truncated"
-            echo "  expected: \$expected"
-            echo "  actual:   \$actual"
-            rm -rf "$REMOTE_DIR/artifacts/$VERSION_ID"
-            exit 1
-          fi
-          chmod +x "\$new"
-          # the channel target captured before the flip (relative, e.g.
-          # ../artifacts/<oldVID>, or "none" on the first deploy), passed in from
-          # the "Capture current channel target" step so a failed restart can roll back.
-          PREV="$PREV_TARGET"
-          # bin/ is created once by the host migration runbook (root-owned base dir,
-          # github_aide-owned bin/). Fail with a clear message if it is missing rather
-          # than letting the ln below emit an opaque "No such file or directory".
-          if [ ! -d "$REMOTE_DIR/bin" ]; then
-            echo "ERROR: $REMOTE_DIR/bin/ does not exist — run the host migration runbook first"
-            exit 1
-          fi
-          # atomic channel flip with a RELATIVE target (resolved from bin/, so
-          # renaming the base dir never breaks it). ln -sfn into a temp name in the
-          # same dir, then mv -Tf over the live symlink in a single rename(2);
-          # ln -sfn directly on the live symlink is NOT atomic (unlink + symlink).
-          # systemctl restart needs a sudoers line:
-          #   github_aide ALL=(root) NOPASSWD: /bin/systemctl restart vpntunnel, /bin/systemctl is-active --quiet vpntunnel, /bin/journalctl -u vpntunnel -n 200 --no-pager
-          #   (the full grant ships as configs/vpntunnel.sudoers)
-          ln -sfn "../artifacts/$VERSION_ID" "$REMOTE_DIR/bin/release.tmp"
-          mv -Tf "$REMOTE_DIR/bin/release.tmp" "$REMOTE_DIR/bin/release"
-          sudo /bin/systemctl restart vpntunnel
-          # give the unit a few seconds to come up (Type=simple returns
-          # immediately; poll until the process is active).
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if sudo /bin/systemctl is-active --quiet vpntunnel; then
-              break
-            fi
-            sleep 1
-          done
-          if ! sudo /bin/systemctl is-active --quiet vpntunnel; then
-            echo "ERROR: vpntunnel unit is not active after restart — rolling channel back"
-            if [ "\$PREV" != "none" ]; then
-              ln -sfn "\$PREV" "$REMOTE_DIR/bin/release.tmp"
-              mv -Tf "$REMOTE_DIR/bin/release.tmp" "$REMOTE_DIR/bin/release"
-              sudo /bin/systemctl restart vpntunnel || true
-            fi
-            dump_diagnostics
-            exit 1
-          fi
-          EOF
-
-      - name: Post-deploy healthcheck
-        # The VPNTUNNEL_ADMIN_TOKEN secret is injected into the runner environment and then
-        # interpolated into the SSH command string by the local bash BEFORE transport.
-        # set +x prevents command tracing from echoing the token to the workflow log;
-        # GHA secret-masking is a second layer of protection.
-        # -k is required: the daemon serves a self-signed cert on loopback; there is
-        # no pinned fingerprint for a localhost-only call (acceptable per plan).
-        # note: secret renamed from DEPLOY_TOKEN (deploy role removed); create VPNTUNNEL_ADMIN_TOKEN
-        # in the PRIME GH environment before the next v* tag or this step will 401.
-        env:
-          VPNTUNNEL_ADMIN_TOKEN: ${{ secrets.VPNTUNNEL_ADMIN_TOKEN }}
-          REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-          SSH_HOST: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-        run: |
-          set +x  # do not echo the curl command — would leak the token
-          set -euo pipefail
-          exec > >(tee -a "$RUNNER_TEMP/deploy_trace.log") 2>&1
-          # /v1/admin/health proves the tunnel handshake is up and the API is serving.
-          # retry up to 30 times (60s total) so a cold WireGuard handshake can complete.
-          # NOTE: no -f. --fail makes curl discard the body on any non-2xx, so a 503
-          # from a still-unhealthy tunnel would log an empty body and hide the cause.
-          # We grep the body ourselves and want it printed verbatim on failure.
-          ok=0
-          for i in $(seq 1 30); do
-            body=$(ssh -i /tmp/deploy_key -p "$SSH_HOSTPORT" \
-              -o BatchMode=yes -o ConnectTimeout=30 \
-              "$SSH_USERNAME@$SSH_HOST" \
-              "curl -sSk -H 'X-Vpntunnel-Token: $VPNTUNNEL_ADMIN_TOKEN' \
-                https://127.0.0.1:8888/v1/admin/health" 2>&1 || true)
-            if echo "$body" | grep -q '"status":"ok"'; then
-              ok=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$ok" -eq 0 ]; then
-            echo "ERROR: /v1/admin/health did not return status=ok after 60s"
-            echo "  - empty/refused body  -> daemon down or crash-looping (check journalctl above)"
-            echo "  - TLS handshake error -> API came up in HTTP mode (-tls-cert-dir missing from ExecStart)"
-            echo "  - JSON with status!=ok -> tunnel handshake not healthy yet"
-            # $body is the daemon's health response (or a curl error) — does NOT
-            # contain the token we sent; safe to log.
-            echo "last body: $body"
-            # the daemon flaps (systemd is-active can pass between restarts), so the
-            # "Deploy on host" diagnostics never fire on a crash-loop. Dump the unit
-            # journal here so the exact startup failure lands in this run's log. The
-            # journalctl invocation matches the deploy user's sudoers rule verbatim.
-            echo "==== journalctl (vpntunnel, last 200) ===="
-            ssh -i /tmp/deploy_key -p "$SSH_HOSTPORT" \
-              -o BatchMode=yes -o ConnectTimeout=30 \
-              "$SSH_USERNAME@$SSH_HOST" \
-              "sudo /bin/journalctl -u vpntunnel -n 200 --no-pager" 2>&1 || true
-            # auto-rollback: flip the channel back to the pre-deploy target and
-            # restart, so an unhealthy deploy self-heals to the last-good version.
-            # PREV_TARGET comes from the "Capture current channel target" step;
-            # "none" means this was the first deploy (nothing to roll back to).
-            if [ "${PREV_TARGET:-none}" != "none" ]; then
-              echo "rolling channel back to $PREV_TARGET"
-              rollback_ok=0
-              ssh -i /tmp/deploy_key -p "$SSH_HOSTPORT" \
-                -o BatchMode=yes -o ConnectTimeout=30 \
-                "$SSH_USERNAME@$SSH_HOST" \
-                "ln -sfn '$PREV_TARGET' '$REMOTE_DIR/bin/release.tmp' && mv -Tf '$REMOTE_DIR/bin/release.tmp' '$REMOTE_DIR/bin/release' && sudo /bin/systemctl restart vpntunnel" 2>&1 \
-                && rollback_ok=1 || true
-              if [ "$rollback_ok" -eq 1 ]; then
-                echo "rollback complete — channel restored to $PREV_TARGET"
-              else
-                echo "ERROR: rollback also failed — channel may be stuck at the bad version; manual intervention required"
-              fi
-            else
-              echo "no previous channel target — first deploy, nothing to roll back to"
-            fi
-            exit 1
-          fi
-
-      - name: Retention cleanup
-        # channel-aware pruning of the immutable artifact store: keep the 3 newest
-        # version dirs (active + 2 rollback candidates) and NEVER delete a dir any
-        # channel symlink still points at. A version referenced by a live channel
-        # but older than the newest 3 is still protected, so pruning can never
-        # leave a dangling channel / dead service.
-        env:
-          REMOTE_DIR: ${{ vars.REMOTE_DIR }}
-          SSH_HOSTNAME: ${{ vars.SSH_HOSTNAME }}
-          SSH_HOSTPORT: ${{ vars.SSH_HOSTPORT }}
-          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
-        run: |
-          set -euo pipefail
-          timeout 1m ssh -i /tmp/deploy_key \
-            -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            -p "$SSH_HOSTPORT" "$SSH_USERNAME@$SSH_HOSTNAME" bash -s <<EOF
-          set -euo pipefail
-          KEEP=3
-          cd "$REMOTE_DIR"
-          # every VERSION_ID any channel symlink resolves to — protected regardless of age.
-          # `continue` (not `&&`) so the loop body always exits 0 on a non-symlink;
-          # otherwise the false `&&` makes the loop exit 1, pipefail propagates it,
-          # and `set -e` aborts the whole cleanup step when bin/ holds no symlinks.
-          in_use=\$(for l in bin/*; do [ -L "\$l" ] || continue; basename "\$(readlink -f "\$l")"; done | sort -u)
-          # delete version dirs past the newest KEEP that no channel references.
-          ls -1dt artifacts/*/ 2>/dev/null | tail -n +\$((KEEP+1)) | while read -r d; do
-            v=\$(basename "\$d")
-            printf '%s\n' "\$in_use" | grep -qxF "\$v" || rm -rf "artifacts/\$v"
-          done
-          EOF
-
-      # do NOT add continue-on-error: true to any of the SSH steps above
-      # — that would let job.status read `success` here even on a failed deploy.
-      - name: Workflow summary
-        if: always()
-        run: |
-          STATUS="${{ job.status }}"
-          TAG="${GITHUB_REF_NAME}"
-          HOST="${{ vars.SSH_HOSTNAME }}"
-          if [ "$STATUS" = "success" ]; then
-            echo "production: ${TAG} deployed to ${HOST}, /v1/admin/health OK" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "production: ${TAG} deploy to ${HOST} failed (status=${STATUS})" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      # Telegram notify steps. ACTION_EMITER_TBOT_TOKEN (the CI emitter bot, distinct from any
-      # app-side bot) is read from env, never interpolated via ${{ … }} into the curl URL, so it
-      # is never echoed. parse_mode=HTML: #HASHTAG (repo name) keeps a shared chat filterable, the
-      # repo is bold, the run is a click-through link, and the failure reason is a <pre> block fed
-      # from $RUNNER_TEMP/deploy_trace.log. The `|| true` keeps a Telegram outage from failing the job.
-      - name: Notify success
-        if: success()
-        env:
-          ACTION_EMITER_TBOT_TOKEN: ${{ secrets.ACTION_EMITER_TBOT_TOKEN }}
-          TELEGRAM_ROOT_CHAT_ID: ${{ vars.TELEGRAM_ROOT_CHAT_ID }}
-          APP_LABEL: ""
-          ACTION: ""
-        run: |
-          [ -n "$ACTION_EMITER_TBOT_TOKEN" ] && [ -n "$TELEGRAM_ROOT_CHAT_ID" ] || exit 0
-          PROJECT_TAG=$(echo "${GITHUB_REPOSITORY##*/}" | tr 'a-z-' 'A-Z_' | tr -cd 'A-Z0-9_')
-          WF_REF="${GITHUB_WORKFLOW_REF%@*}"; WF_FILE="${WF_REF##*/}"
-          LABEL="${APP_LABEL:+$APP_LABEL }"
-          ACTION="${ACTION:-deploy}"
-          text=$(printf '#%s %s%s <b>passed</b>\n<b>%s</b> <i>(%s)</i>\nref:  %s (%s)\nrun:  <a href="%s/%s/actions/runs/%s">#%s</a>' \
-            "$PROJECT_TAG" "$LABEL" "$ACTION" "$GITHUB_REPOSITORY" "$WF_FILE" "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ID")
-          curl -s -X POST "https://api.telegram.org/bot${ACTION_EMITER_TBOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TELEGRAM_ROOT_CHAT_ID}" \
-            --data-urlencode "text=${text}" \
-            -d parse_mode=HTML -d disable_web_page_preview=true >/dev/null || true
-
-      - name: Notify failure
-        if: failure()
-        env:
-          ACTION_EMITER_TBOT_TOKEN: ${{ secrets.ACTION_EMITER_TBOT_TOKEN }}
-          TELEGRAM_ROOT_CHAT_ID: ${{ vars.TELEGRAM_ROOT_CHAT_ID }}
-          APP_LABEL: ""
-          ACTION: ""
-        run: |
-          [ -n "$ACTION_EMITER_TBOT_TOKEN" ] && [ -n "$TELEGRAM_ROOT_CHAT_ID" ] || exit 0
-          PROJECT_TAG=$(echo "${GITHUB_REPOSITORY##*/}" | tr 'a-z-' 'A-Z_' | tr -cd 'A-Z0-9_')
-          WF_REF="${GITHUB_WORKFLOW_REF%@*}"; WF_FILE="${WF_REF##*/}"
-          LABEL="${APP_LABEL:+$APP_LABEL }"
-          ACTION="${ACTION:-deploy}"
-          # surface the captured failure reason from the shared trace (see the exec-tee line at
-          # the top of the deploy steps); last error-ish lines explain the failure inline.
-          # the second grep -v drops journalctl lines (syslog short format:
-          # "Mon DD HH:MM:SS host vpntunnel[pid]: ...") so daemon log content — which
-          # may include peer_endpoint and other egress topology — never reaches Telegram.
-          # our own control messages (ERROR:, hints) and ssh/scp transport errors have no
-          # such prefix and pass through.
-          reason=""
-          if [ -f "$RUNNER_TEMP/deploy_trace.log" ]; then
-            reason=$(grep -iE 'error|sudo:|denied|mismatch|not active|not found|refused|timed out|no route' \
-              "$RUNNER_TEMP/deploy_trace.log" \
-              | grep -vE '^[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} ' \
-              | tail -n 3 | cut -c1-300)
-          fi
-          text=$(printf '#%s %s%s <b>failed</b>\n<b>%s</b> <i>(%s)</i>\nref:  %s (%s)\nrun:  <a href="%s/%s/actions/runs/%s">#%s</a>' \
-            "$PROJECT_TAG" "$LABEL" "$ACTION" "$GITHUB_REPOSITORY" "$WF_FILE" "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ID")
-          if [ -n "$reason" ]; then
-            esc=$(printf '%s' "$reason" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-            text=$(printf '%s\n<pre>%s</pre>' "$text" "$esc")
-          fi
-          curl -s -X POST "https://api.telegram.org/bot${ACTION_EMITER_TBOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TELEGRAM_ROOT_CHAT_ID}" \
-            --data-urlencode "text=${text}" \
-            -d parse_mode=HTML -d disable_web_page_preview=true >/dev/null || true
+          ref="ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}"
+          echo "image: ${ref}"
+          echo "image: \`${ref}\`" >> "$GITHUB_STEP_SUMMARY"
