@@ -128,9 +128,6 @@ make lint        # the same over the whole tree; red until the standing findings
 make format      # go fmt ./...   (there is no `make fmt` target)
 make clean       # rm -rf ./build ./tmp/*.tmp
 make generate-vpn-config  # interactive .conf generator; ARGS="-force" overwrites
-make init        # provision/update the host, then deploy-nginx — sudo operator only
-make deploy-nginx  # install the edge vhost and reload nginx
-make healthz     # over SSH: assert Mullvad egress + health plane on prod
 make examination # PASS/FAIL every API route against a local `make run` daemon
 ```
 
