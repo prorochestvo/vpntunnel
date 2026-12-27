@@ -110,13 +110,15 @@ bytes, mode 0600) if it is absent. Treat it like a private key — see
 
 ## Using the proxy (as a client)
 
-You need the proxy URL (`http://<host>:7788`) and a Bearer token, both from the
-operator. The auth header is **always** `Proxy-Authorization` — never
+You need the proxy URL and a Bearer token, both from the operator. On vault the
+proxy is `http://10.77.0.1:17400`, reachable over WireGuard (`wg0`). Port `7788`
+is the local dev port only. The auth header is **always** `Proxy-Authorization` — never
 `Authorization`, which would travel to the upstream origin and leak the token.
 
 ```bash
 # HTTPS via CONNECT, or HTTP via forward proxy — same invocation, different scheme
-curl --proxy http://<host>:7788 \
+# (vault: 10.77.0.1:17400 over wg0; local dev: 127.0.0.1:7788)
+curl --proxy http://10.77.0.1:17400 \
      --proxy-header "Proxy-Authorization: Bearer <token>" \
      https://example.com
 ```
