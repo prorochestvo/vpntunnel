@@ -38,6 +38,10 @@ settings), so that vault pulls it without a credential.
   `/data/state` and `/data/logs`.
 - The daemon requires its token files to be owned by the process UID, so the
   mounted `configs/` tree is owned by `10001`.
+- `gvisor.dev/gvisor` stays pinned at `v0.0.0-20250503011706-39ed1f5ac29c`.
+  Newer revisions fail with a “two packages in same dir” build error. The
+  wireguard-go `tun/netstack` dependency adds about 20 MB to the binary and
+  10–50 MB RSS.
 
 Check an image locally:
 
@@ -56,8 +60,9 @@ docker run --rm --read-only --cap-drop ALL --user 10001 vpntunnel:local -h
 | `/var/lib/vault/vpntunnel/logs` | `access.log`, mounted at `/data/logs`. |
 
 Ports: the proxy listens on `10.77.0.1:17400` (WireGuard peers only, container
-port `7788`); the API listens on `127.0.0.1:8888`. Neither is public. The public
-API hostname is a Cloudflare Tunnel ingress to `http://127.0.0.1:8888`, plain
+port `7788`); the API listens on container port `8888`, published on
+`127.0.0.1:7002`. Neither is public. The public API hostname is a Cloudflare
+Tunnel ingress to `http://127.0.0.1:7002`, plain
 HTTP: TLS on a loopback hop gives no authentication, and `-tls-cert-dir` needs a
 writable directory, which the read-only rootfs forbids.
 
@@ -82,7 +87,7 @@ together.
 docker ps --filter name=vpntunnel
 journalctl CONTAINER_NAME=vpntunnel --since '10 minutes ago'
 # health, from vault; keep the token out of shell history (header file, mode 0400)
-curl -sS -H @/root/vpntunnel-admin.hdr http://127.0.0.1:8888/v1/admin/health
+curl -sS -H @/root/vpntunnel-admin.hdr http://127.0.0.1:7002/v1/admin/health
 ```
 
 ## Rotating the exit
@@ -95,10 +100,10 @@ scheduler is installed: the old cron job is retired. Call it by hand when needed
 
 ```bash
 # gated: rotates only when no streaming client sessions are in flight.
-curl -X POST -H @/root/vpntunnel-admin.hdr http://127.0.0.1:8888/v1/admin/rotate
+curl -X POST -H @/root/vpntunnel-admin.hdr http://127.0.0.1:7002/v1/admin/rotate
 
 # forced: rotates immediately.
-curl -X POST -H @/root/vpntunnel-admin.hdr "http://127.0.0.1:8888/v1/admin/rotate?force=true"
+curl -X POST -H @/root/vpntunnel-admin.hdr "http://127.0.0.1:7002/v1/admin/rotate?force=true"
 ```
 
 Response bodies:
@@ -148,12 +153,8 @@ The daemon emits two log streams:
 - Auth failures: `client_addr`, `method`, `target`, `reason` (one of
   `missing`, `wrong_scheme`, `wrong_token`, `malformed`). **Never** the
   token itself.
-- **Auth bypass (loopback)**. One line per request when `auth` is configured and
-  the client connects from `127.0.0.0/8` or `::1`. Shape: `msg="auth bypassed"`,
-  fields `reason=loopback`, `client_addr=<RemoteAddr>`. Expected during normal
-  local use; spot-check `client_addr` if you see unexpectedly high volume —
-  every value must be an actual loopback address, since the log line only
-  fires when `isLoopbackRemote` returns true.
+- When `vpnstream.auth` is configured, auth failures include loopback clients.
+  A missing or invalid token receives `407 Proxy Authentication Required`.
 
 ```bash
 journalctl CONTAINER_NAME=vpntunnel -f
@@ -183,11 +184,11 @@ The access log has no `Authorization` or `Proxy-Authorization` field by
 design. The Bearer token never appears in any log stream.
 
 **Health endpoint** — `GET /v1/admin/health` on `api.listen` (in the container
-`0.0.0.0:8888`, published on vault as `127.0.0.1:8888`) returns the aggregated multi-tunnel health snapshot.
-Requires the `X-Vpntunnel-Token` header with the admin token — there is no
-loopback bypass on the API server. The API is plain HTTP unless the daemon was
-started with `-tls-cert-dir`. The container does not pass that flag: TLS ends at
-Cloudflare and cloudflared forwards plain HTTP over loopback.
+`0.0.0.0:8888`, published on vault as `127.0.0.1:7002`) returns the aggregated multi-tunnel health snapshot.
+Every request requires the `X-Vpntunnel-Token` header with the admin token. The
+API is plain HTTP unless the daemon was started with `-tls-cert-dir`. The
+container does not pass that flag: TLS ends at Cloudflare and cloudflared
+forwards plain HTTP over loopback.
 
 Response body shape:
 

@@ -30,7 +30,6 @@ subject — this file keeps only the tripwire.
 |---|---|
 | `vpntunnel-http-api` | `internal/gateway/**`, `internal/application/proxy.go`, any `/v1/...` route, `X-Vpntunnel-Token`, `X-Request-Id`, the `/v1/admin/health` body |
 | `vpntunnel-config` | `internal/infrastructure/config`, `internal/policy`, `internal/application/tunnelpool`, `wgconf`, any `proxy.json` key, the `-tls-*` flags, tunnel discovery |
-| `vpntunnel-deployment` | `Makefile` deploy targets, `configs/*` host files, `.github/workflows/*`, `/opt/vpntunnel/` layout, `.env` vars, `go.mod` pins, `./configs/tunnels/` |
 
 Generic Go conventions (style, declaration order, test structure, godoc, error discipline,
 build hygiene, organisation) come from the `stack-go` plugin skills and are not restated
@@ -58,15 +57,17 @@ backticked span from the old text and confirming each survives somewhere.
 ## Project state
 
 `vpntunnel` is a lightweight forward HTTP proxy routing all egress through a userspace
-WireGuard tunnel (no root required). v6 ships one daemon to the production host as a systemd
-service. One environment, one host. Server-side state lives at `/opt/vpntunnel/`, hand-authored
-once during setup. Deploy detail: skill `vpntunnel-deployment`.
+WireGuard tunnel (no root required). v6 ships a container image to GHCR. The vault repository
+deploys it to `vault` with a read-only config mount at `/etc/vpntunnel`, state at
+`/data/state`, and logs at `/data/logs`. The proxy listens on `10.77.0.1:17400`.
+The admin API uses plain HTTP on container port `8888`, published at
+`127.0.0.1:7002`; Cloudflare terminates TLS.
 
 Operator flow: download a wg-quick `.conf` from mullvad.net or any WireGuard provider, drop it
 into `./configs/tunnels/` — **auto-discovered on the next startup; no change to
 `configs/proxy.json` is needed** — then run `./build/vpntunnel -config configs/proxy.json`
-(plain HTTP locally, no TLS flags for dev). Production passes `-tls-cert-dir` on the systemd
-`ExecStart` line. `make generate-vpn-config` writes a `.conf` interactively (Mullvad zip ingest).
+(plain HTTP locally, no TLS flags for dev). Production runs the same plain HTTP API behind the
+Cloudflare tunnel. `make generate-vpn-config` writes a `.conf` interactively (Mullvad zip ingest).
 
 ### Binaries
 
@@ -102,13 +103,12 @@ into `./configs/tunnels/` — **auto-discovered on the next startup; no change t
 
 The proxy listener (default `127.0.0.1:7788`) dispatches `CONNECT` to `HandleCONNECT` and
 everything else to `HandleHTTP`. The API listener (default `127.0.0.1:8888`) serves four frozen
-`/v1` routes behind an `X-Vpntunnel-Token` admin/proxy role split. Two silent breakages:
+`/v1` routes behind an `X-Vpntunnel-Token` admin/proxy role split. Two security contracts:
 
-- **Loopback clients are not authenticated at all** — the token check is skipped for
-  them, which is the whole reason the listener binds loopback. Binding anything else
-  exposes the proxy unauthenticated. For every other client the challenge must be written
-  before the hijack: a `407 Proxy Authentication Required` written after it has no status
-  line left to write.
+- **Loopback clients require proxy auth when configured.** Binding the listener outside
+  loopback without configuring auth exposes the proxy to the network. For every client the
+  challenge must be written before the hijack: a `407 Proxy Authentication Required`
+  written after it has no status line left to write.
 - **The `/v1/admin/health` body is fixed**: `{status, tunnels: [...]}`, each entry exactly
   `{id, healthy, handshake_age_seconds}`. Never add `peer_endpoint`, key material, the peer
   public key, or `TunnelHealth.Err` text.
@@ -172,9 +172,8 @@ otherwise. Project-specific constraints:
 - **Forbidden imports**: enforced by golangci-lint `depguard` in `.golangci.yml`. Add a module
   there only when the team rejects one.
 - **`gvisor.dev/gvisor` is pinned** at `v0.0.0-20250503011706-39ed1f5ac29c`; newer revisions
-  fail to build. Why, and its size cost: skill `vpntunnel-deployment`.
-- **Never log deploy private-key contents** (`SSH_PRIVATEKEY`, scoped to the `PRIME` GH
-  environment) in workflow output.
+  fail with a “two packages in same dir” build error. It is pulled in by wireguard-go's
+  `tun/netstack` and adds about 20 MB to the binary and 10–50 MB RSS; see [DEPLOY.md](DEPLOY.md).
 
 ## Working agreement
 

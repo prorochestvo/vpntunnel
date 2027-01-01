@@ -48,8 +48,6 @@ backport stream.
 - WireGuard `.conf` files live in `./configs/tunnels/`, mode `0400`,
   gitignored.
 - Bearer tokens live in `./configs/auth/`, mode `0400`, gitignored.
-- The deploy SSH key (`SSH_PRIVATEKEY` GH secret) is ed25519, passphrase-less,
-  scoped to the `PRIME` GH Environment, dedicated to the production host.
 - The `/healthz` endpoint is unauthenticated by design. Keep it on loopback
   unless you intend to expose tunnel-uptime as a public oracle.
 

@@ -110,18 +110,19 @@ package was renamed `tunnelpool`.)
 `vpnstream.auth` — optional proxy bearer token. Pick **one** of `token` or `token_file`;
 setting both is a config error. Missing means proxy auth is disabled entirely.
 
-`api.vpn.async.storage_path` — path for async job state, default
-`/opt/vpntunnel/state/async.db`. The async TTL and concurrency knobs are **built-in constants
-in `internal/application/asyncjob`**, not configurable. (Pre-restructure paths say
+`api.vpn.async.storage_path` — path for async job state. Production sets this to
+`/data/state/async.db` in the container config. The async TTL and concurrency knobs
+are **built-in constants in `internal/application/asyncjob`**, not configurable.
+(Pre-restructure paths say
 `internal/asyncjob`.)
 
 ## TLS is CLI flags, not config
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-tls-cert-dir` | `""` (HTTP mode) | Directory holding the API TLS cert/key. Empty means plain HTTP — loopback/dev only. Production must pass `/opt/vpntunnel/tls/`. A relative value resolves against the cwd, not the config dir. |
+| `-tls-cert-dir` | `""` (HTTP mode) | Directory holding the API TLS cert/key. Empty means plain HTTP. Production leaves this empty; Cloudflare terminates TLS. A relative value resolves against the cwd, not the config dir. |
 | `-tls-hostname` | `localhost` | TLS server name embedded in the API certificate. |
 | `-tls-ip-sans` | `` (empty) | Comma-separated list of IP Subject Alternative Names. |
 
-Production sets these on the systemd `ExecStart` line from `/opt/vpntunnel/.env`; see the
-`vpntunnel-deployment` skill.
+Production sets the daemon flags in the vault compose `command`. It does not pass
+`-tls-cert-dir`, so the container serves plain HTTP to the Cloudflare tunnel.
