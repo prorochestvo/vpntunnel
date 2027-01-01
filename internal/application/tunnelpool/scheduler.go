@@ -174,22 +174,35 @@ func (s *OnDemandScheduler) Route(ctx context.Context, tunnelID string) (dialer 
 		return nil, nil, nil, ctx.Err()
 	}
 
+	rel := func() {
+		// blocking send guarded by done: while Run is alive the send always
+		// lands (so activeJobs stays exact, which the grace/idle timers rely
+		// on); once Run has exited, done unblocks us instead of leaking.
+		select {
+		case s.releaseCh <- struct{}{}:
+		case <-s.done:
+		}
+	}
+
 	select {
 	case reply := <-replyCh:
 		if reply.err != nil {
 			return nil, nil, nil, reply.err
 		}
-		rel := func() {
-			// blocking send guarded by done: while Run is alive the send always
-			// lands (so activeJobs stays exact, which the grace/idle timers rely
-			// on); once Run has exited, done unblocks us instead of leaking.
-			select {
-			case s.releaseCh <- struct{}{}:
-			case <-s.done:
-			}
-		}
 		return reply.dialer, reply.resolver, rel, nil
 	case <-ctx.Done():
+		// Run already holds the request and can still grant it. A grant counts
+		// as an active job, so hand it back, or activeJobs never returns to
+		// zero and the scheduler never switches zones again.
+		go func() {
+			select {
+			case reply := <-replyCh:
+				if reply.err == nil {
+					rel()
+				}
+			case <-s.done:
+			}
+		}()
 		return nil, nil, nil, ctx.Err()
 	}
 }
