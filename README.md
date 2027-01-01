@@ -43,7 +43,7 @@ is opaque.
 - **Health endpoint** — aggregated multi-tunnel readiness at
   `GET /v1/admin/health`: `ok` / `degraded` / `down` with per-tunnel handshake age.
 - **Optional Telegram notifications** on tunnel changes (startup, reconnect,
-  on-demand zone switches).
+  on-demand zone switches), configured by the deployment environment.
 - **Single static binary** (`CGO_ENABLED=0`) in a distroless non-root image
   (`ghcr.io/prorochestvo/vpntunnel`), run as a container on vault — see
   [DEPLOY.md](./DEPLOY.md).
@@ -157,8 +157,8 @@ curl -sS \
 # 503 {"status":"down",    "tunnels":[{"id":"se-sto","healthy":false,"handshake_age_seconds":312}]}
 ```
 
-Unlike the proxy listener, the API server has **no loopback bypass** — every
-request must carry `X-Vpntunnel-Token`. (The `$(cat ...)` puts the token in your
+Every API request must carry `X-Vpntunnel-Token`, including requests from
+loopback. (The `$(cat ...)` puts the token in your
 shell history; pass it via an env var if that matters.)
 
 ## Configuration
@@ -198,8 +198,8 @@ A few things that are **not** in `proxy.json`, or that bite if missed:
   HTTP behind cloudflared.
 - **Optional Telegram notifications** via the `VPNTUNNEL_TELEGRAMBOT_DSN` env
   var (`tbot://<adminChatID>:@<botToken>/`). Unset disables them; a malformed
-  DSN only warns and disables — it never blocks startup. See
-  [`configs/env.example`](./configs/env.example).
+  DSN only warns and disables — it never blocks startup. The vault deployment
+  supplies this value through its secret seed; see [DEPLOY.md](./DEPLOY.md).
 
 ## Deploying
 
@@ -226,11 +226,9 @@ on loopback, an SSH tunnel, or a Tailscale/WireGuard overlay), does **not**
 prevent client-side DNS leaks, and does **not** defend against traffic analysis
 by your WireGuard provider.
 
-- **Loopback bypass (forward proxy only).** Clients reaching the forward proxy
-  from `127.0.0.1`/`::1` skip the Bearer challenge. If you change
-  `vpnstream.listen` to a non-loopback address, you **must** also configure
-  `vpnstream.auth`, or the proxy is open to any network client. The API listener
-  has no such bypass.
+- **Forward-proxy auth.** When `vpnstream.auth` is configured, every client must
+  send a valid Bearer token, including clients on loopback. Without auth, restrict
+  `vpnstream.listen` to a trusted network.
 - **Secrets discipline.** WireGuard `.conf` files, Bearer/API tokens, and the
   tunnel-id HMAC key all live under `./configs/` at mode `0600`, gitignored. The
   two API token files are rejected at startup unless they are exactly `0600` and

@@ -1024,3 +1024,52 @@ func TestOnDemandScheduler_Notifier(t *testing.T) {
 		require.NoError(t, <-routeErrCh)
 	})
 }
+
+// TestOnDemandScheduler_canceledWaiter covers a grant that reaches a caller
+// whose context expired while it waited for the switch. The scheduler must
+// get that job back, or it never switches to another zone again.
+func TestOnDemandScheduler_canceledWaiter(t *testing.T) {
+	t.Parallel()
+	epoch := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(epoch)
+	es := schedulerEligibleSet(t, "us-nyc-wg-001", "gb-lon-wg-001")
+	b := newSchedulerDeviceBuilder()
+	const grace = 5 * time.Second
+	const settle = time.Second
+	sched := NewOnDemandScheduler(defaultSchedulerOpts(es, b.builder(epoch), settle, grace, time.Hour, clk))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go sched.Run(ctx)
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	usErr := make(chan error, 1)
+	go func() {
+		_, _, _, err := sched.Route(reqCtx, "us-nyc-wg-001")
+		usErr <- err
+	}()
+	require.True(t, clk.AwaitTimers(1, 500*time.Millisecond), "settle timer (US) not registered")
+	reqCancel()
+	require.ErrorIs(t, <-usErr, context.Canceled)
+	clk.Advance(settle) // the US device comes up and is granted to the gone caller
+	awaitBuilds(t, b, 1, time.Second)
+
+	// Only the settle timer existed, and it fired. The drained grant comes back
+	// as a release, which arms the idle TTL: that timer is the sign.
+	require.True(t, clk.AwaitTimers(1, 500*time.Millisecond), "idle timer not registered: the grant was not released")
+	gbErr := make(chan error, 1)
+	go func() {
+		_, _, rel, err := sched.Route(ctx, "gb-lon-wg-001")
+		if err == nil {
+			rel()
+		}
+		gbErr <- err
+	}()
+	// the stale idle timer stays registered, so count it in.
+	require.True(t, clk.AwaitTimers(2, 500*time.Millisecond), "grace timer not registered")
+	clk.Advance(grace)
+	require.True(t, clk.AwaitTimers(2, 500*time.Millisecond), "settle timer (GB) not registered")
+	clk.Advance(settle)
+	require.NoError(t, <-gbErr)
+	assert.Equal(t, []string{"us-nyc-wg-001", "gb-lon-wg-001"}, b.buildList())
+}
