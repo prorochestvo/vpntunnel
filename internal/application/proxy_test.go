@@ -684,52 +684,18 @@ func TestProxyService_HandleHTTP(t *testing.T) {
 			"Bearer with trailing space and no token must be classified as malformed, not wrong_token")
 	})
 
-	t.Run("auth enabled bypasses loopback IPv4", func(t *testing.T) {
+	t.Run("auth enabled rejects loopback without a valid token", func(t *testing.T) {
 		t.Parallel()
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = fmt.Fprint(w, "ok")
-		}))
-		t.Cleanup(upstream.Close)
-
-		var lb lockedBuffer
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
-			o.Verifier = &mockVerifier{verifyFn: func(string) bool {
-				t.Fatal("verifier must not be called for loopback client")
-				return false
-			}}
-			o.OpLog = slog.New(slog.NewJSONHandler(&lb, nil))
+			o.Verifier = &mockVerifier{verifyFn: func(string) bool { return false }}
 		})
-		req := httptest.NewRequest(http.MethodGet, upstream.URL, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.com/", http.NoBody)
 		req.RemoteAddr = "127.0.0.1:12345"
 		rr := httptest.NewRecorder()
 		svc.HandleHTTP(rr, req)
 
-		require.Equal(t, http.StatusOK, rr.Code)
-		assert.Contains(t, lb.String(), `"reason":"loopback"`)
-	})
-
-	t.Run("auth enabled bypasses loopback IPv6", func(t *testing.T) {
-		t.Parallel()
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = fmt.Fprint(w, "ok")
-		}))
-		t.Cleanup(upstream.Close)
-
-		var lb lockedBuffer
-		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
-			o.Verifier = &mockVerifier{verifyFn: func(string) bool {
-				t.Fatal("verifier must not be called for loopback client")
-				return false
-			}}
-			o.OpLog = slog.New(slog.NewJSONHandler(&lb, nil))
-		})
-		req := httptest.NewRequest(http.MethodGet, upstream.URL, nil)
-		req.RemoteAddr = "[::1]:12345"
-		rr := httptest.NewRecorder()
-		svc.HandleHTTP(rr, req)
-
-		require.Equal(t, http.StatusOK, rr.Code)
-		assert.Contains(t, lb.String(), `"reason":"loopback"`)
+		assert.Equal(t, http.StatusProxyAuthRequired, rr.Code)
+		assert.Equal(t, `Bearer realm="vpntunnel"`, rr.Header().Get("Proxy-Authenticate"))
 	})
 
 	t.Run("auth enabled rejects non-loopback", func(t *testing.T) {
@@ -1140,10 +1106,7 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
 			o.Verifier = v
 		})
-		// force non-loopback so the loopback bypass does not fire and the token
-		// check is the actual code path under test.
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.RemoteAddr = "192.0.2.4:12345"
 			svc.HandleCONNECT(w, r)
 		}))
 		t.Cleanup(proxyServer.Close)
@@ -1169,7 +1132,6 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
 			o.Verifier = &mockVerifier{verifyFn: func(string) bool { return false }}
 		})
-		// override RemoteAddr to non-loopback so the bypass does not fire
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.RemoteAddr = "192.0.2.4:12345"
 			svc.HandleCONNECT(w, r)
@@ -1198,7 +1160,6 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
 			o.Verifier = v
 		})
-		// override RemoteAddr to non-loopback so the bypass does not fire
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.RemoteAddr = "192.0.2.4:12345"
 			svc.HandleCONNECT(w, r)
@@ -1228,7 +1189,6 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
 			o.Verifier = v
 		})
-		// override RemoteAddr to non-loopback so the bypass does not fire
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.RemoteAddr = "192.0.2.4:12345"
 			svc.HandleCONNECT(w, r)
@@ -1263,7 +1223,6 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 			o.Verifier = v
 			o.OpLog = logger
 		})
-		// override RemoteAddr to non-loopback so the bypass does not fire
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.RemoteAddr = "192.0.2.4:12345"
 			svc.HandleCONNECT(w, r)
@@ -1286,48 +1245,25 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 			"the attempted token must never appear in any log output")
 	})
 
-	t.Run("auth enabled bypasses loopback", func(t *testing.T) {
+	t.Run("auth enabled rejects loopback without a valid token", func(t *testing.T) {
 		t.Parallel()
-		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = echoLn.Close() })
-		go func() {
-			conn, err := echoLn.Accept()
-			if err != nil {
-				return
-			}
-			defer func() { _ = conn.Close() }()
-			_, _ = io.Copy(conn, conn)
-		}()
-
-		var lb lockedBuffer
 		svc := newTestService(t, directDialer(), func(o *application.ProxyServiceOptions) {
-			o.Verifier = &mockVerifier{verifyFn: func(string) bool {
-				t.Fatal("verifier must not be called for loopback client")
-				return false
-			}}
-			o.OpLog = slog.New(slog.NewJSONHandler(&lb, nil))
+			o.Verifier = &mockVerifier{verifyFn: func(string) bool { return false }}
 		})
 		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			svc.HandleCONNECT(w, r)
 		}))
 		t.Cleanup(proxyServer.Close)
 
-		target := echoLn.Addr().String()
-		conn, err := net.Dial("tcp", proxyServer.Listener.Addr().String())
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodConnect, proxyServer.URL, http.NoBody)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close() })
+		req.Host = "example.com:443"
 
-		// the proxy server loopback address means RemoteAddr will be 127.0.0.1:port
-		_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-		require.NoError(t, err)
-
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, nil)
+		resp, err := proxyServer.Client().Do(req)
 		require.NoError(t, err)
 		defer func() { _ = resp.Body.Close() }()
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Contains(t, lb.String(), `"reason":"loopback"`)
+		assert.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
+		assert.Equal(t, `Bearer realm="vpntunnel"`, resp.Header.Get("Proxy-Authenticate"))
 	})
 
 	t.Run("auth enabled rejects non-loopback", func(t *testing.T) {
@@ -1353,35 +1289,6 @@ func TestProxyService_HandleCONNECT(t *testing.T) {
 		assert.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
 		assert.Equal(t, `Bearer realm="vpntunnel"`, resp.Header.Get("Proxy-Authenticate"))
 	})
-}
-
-func TestIsLoopbackRemote(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		addr string
-		want bool
-	}{
-		{"127.0.0.1:12345", true},
-		{"127.0.0.1:0", true},
-		{"[::1]:12345", true},
-		{"[::ffff:127.0.0.1]:80", true},
-		{"192.0.2.4:12345", false},
-		{"", false},
-		{"garbage", false},
-		{"127.0.0.1", false},       // no port — SplitHostPort error
-		{"127.0.0.1.:1234", false}, // trailing dot — ParseIP returns nil
-		{"notanip:1234", false},    // not an IP address
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.addr, func(t *testing.T) {
-			t.Parallel()
-			got := application.IsLoopbackRemote(tc.addr)
-			assert.Equal(t, tc.want, got, "addr=%q", tc.addr)
-		})
-	}
 }
 
 // dialer mirrors the unexported outbound-connection port application declares
